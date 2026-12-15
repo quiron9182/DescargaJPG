@@ -1,0 +1,14 @@
+NUEVA VERSIÓN: NORMALIZACIÓN DE RUTAS PFLEIDERER
+
+El error mostrado se debía a que las fichas exponen algunas imágenes como rutas
+internas del servidor, por ejemplo \V\file_pim\_processed_\..., y no como URLs.
+Este script intenta convertirlas a rutas públicas bajo https://www.pfleiderer.com/.
+
+1. Descomprime este paquete en una carpeta nueva.
+2. Ejecuta Iniciar_Pfleiderer_RUTAS_CORREGIDAS.bat.
+3. Requiere Windows, Python 3 e Internet.
+4. Genera Pfleiderer_Imagenes_JPG.zip y un CSV de incidencias si hay fallos.
+
+IMPORTANTE: esta versión está preparada para reconocer y normalizar las rutas
+que aparecen en la captura. El sitio puede cambiar su HTML o bloquear solicitudes;
+si eso ocurre, el CSV indicará los decorativos que requieren otro método.
