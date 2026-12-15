@@ -1,0 +1,181 @@
+from pathlib import Path
+import openpyxl, json, zipfile, re, py_compile
+
+src = "/mnt/data/Catalogo_Pfleiderer_412_Decorativos(1).xlsx"
+wb = openpyxl.load_workbook(src, data_only=True)
+ws = wb["Decorativos"]
+records=[]
+for r in range(2, ws.max_row+1):
+    code=str(ws.cell(r,1).value or "").strip()
+    name=str(ws.cell(r,2).value or "").strip()
+    cell=ws.cell(r,5)
+    href=cell.hyperlink.target if cell.hyperlink else str(cell.value or "")
+    if code and href.startswith("http"):
+        records.append({"codigo":code,"nombre":name,"ficha":href})
+
+payload=json.dumps(records,ensure_ascii=False)
+script=r'''# -*- coding: utf-8 -*-
+"""
+Descarga las miniaturas reales de Pfleiderer desde las fichas exactas del Excel.
+Busca el elemento IMG cuyo ALT contiene el código y usa su SRC actual.
+Reanuda descargas: si un JPG ya existe y es válido, lo conserva.
+"""
+import urllib.request, urllib.error, re, time, csv, zipfile, json
+from pathlib import Path
+from html import unescape
+from urllib.parse import urljoin
+
+REGISTROS = __RECORDS__
+
+def safe_name(s):
+    s=re.sub(r'[<>:"/\\\\|?*]+','',s)
+    s=re.sub(r'\\s+','_',s.strip())
+    return s[:90] or "Sin_nombre"
+
+def get_html(url):
+    req=urllib.request.Request(url,headers={
+        "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "Accept-Language":"en-US,en;q=0.9"
+    })
+    with urllib.request.urlopen(req,timeout=50) as resp:
+        return resp.read().decode("utf-8","ignore")
+
+def find_image_url(page, code):
+    page=unescape(page).replace("\\\\/", "/")
+    # Primero: IMG que se presenta como la miniatura del decorativo (ALT empieza por el código).
+    tags=re.findall(r'<img\\b[^>]*>',page,re.I|re.S)
+    matches=[]
+    for tag in tags:
+        alt=re.search(r'\\balt=["\\']([^"\\']*)["\\']',tag,re.I)
+        src=re.search(r'\\b(?:src|data-src)=["\\']([^"\\']+)["\\']',tag,re.I)
+        if alt and src and re.match(r'^\\s*'+re.escape(code)+r'\\b',alt.group(1),re.I):
+            matches.append(urljoin("https://www.pfleiderer.com/",src.group(1).replace("\\\\","/")))
+    if matches:
+        # Preferir el JPG 100x100 de muestra.
+        matches.sort(key=lambda u: ("detail-100-x-100-mm" not in u.lower(), "_processed_" not in u.lower()))
+        return matches[0]
+
+    # Segundo: cualquier URL actual de la ficha que incluya el código y sea una imagen.
+    raw=re.findall(r'''(?i)(https?://[^"'< >]+|/file_pim/[^"'< >]+)''',page)
+    matches=[]
+    for item in raw:
+        item=item.replace("\\\\","/").replace("\\/", "/")
+        if code.lower() in item.lower() and re.search(r'\\.(?:jpg|jpeg|png|webp)(?:\\?|$)',item,re.I):
+            matches.append(urljoin("https://www.pfleiderer.com/",item))
+    if matches:
+        matches=list(dict.fromkeys(matches))
+        matches.sort(key=lambda u: ("detail-100-x-100-mm" not in u.lower(), "_processed_" not in u.lower()))
+        return matches[0]
+    raise RuntimeError("La ficha no contiene una imagen con ALT/código coincidente")
+
+def download_image(url, target_base):
+    req=urllib.request.Request(url,headers={
+        "User-Agent":"Mozilla/5.0",
+        "Referer":"https://www.pfleiderer.com/"
+    })
+    with urllib.request.urlopen(req,timeout=60) as resp:
+        data=resp.read()
+        ctype=(resp.headers.get("Content-Type") or "").lower()
+    if not data or (ctype and not ctype.startswith("image/")):
+        raise RuntimeError("La URL no devolvió una imagen")
+    if data.startswith(bytes([255,216])): ext=".jpg"
+    elif data.startswith(bytes([137,80,78,71])): ext=".png"
+    elif data[:4]==b"RIFF" and data[8:12]==b"WEBP": ext=".webp"
+    else: raise RuntimeError("Respuesta sin firma de imagen JPG/PNG/WebP")
+    target=target_base.with_suffix(ext)
+    target.write_bytes(data)
+    return target.name
+
+def main():
+    base=Path(__file__).resolve().parent
+    folder=base/"Pfleiderer_Imagenes"
+    folder.mkdir(exist_ok=True)
+    ok=[]; fails=[]
+    total=len(REGISTROS)
+    print("Pfleiderer: extracción desde el IMG/ALT de la ficha oficial.")
+    print("Reanudación activada: conserva las imágenes descargadas anteriormente.")
+    print("Total:",total,"\\n")
+    for i,item in enumerate(REGISTROS,1):
+        code=item["codigo"]; name=item["nombre"]
+        base_name=safe_name(code+"_"+name)
+        existing=next((p for p in folder.glob(base_name+".*") if p.suffix.lower() in (".jpg",".jpeg",".png",".webp") and p.is_file() and p.stat().st_size>1000),None)
+        if existing:
+            ok.append({"orden":i,"codigo":code,"nombre":name,"archivo":existing.name,"url_imagen":"(ya descargada)"})
+            print(f"[{i}/{total}] YA EXISTE {code} - {existing.name}")
+            continue
+        try:
+            page=get_html(item["ficha"])
+            img=find_image_url(page,code)
+            filename=download_image(img,folder/(base_name+".jpg"))
+            ok.append({"orden":i,"codigo":code,"nombre":name,"archivo":filename,"url_imagen":img})
+            print(f"[{i}/{total}] OK {code} - {filename}")
+        except Exception as e:
+            fails.append({"orden":i,"codigo":code,"nombre":name,"ficha":item["ficha"],"error":str(e)})
+            print(f"[{i}/{total}] ERROR {code}: {e}")
+        time.sleep(0.1)
+
+    def save_csv(path,rows,fields):
+        with path.open("w",newline="",encoding="utf-8-sig") as f:
+            w=csv.DictWriter(f,fieldnames=fields); w.writeheader(); w.writerows(rows)
+    manifest=base/"Pfleiderer_Imagenes_Descargadas.csv"
+    save_csv(manifest,ok,["orden","codigo","nombre","archivo","url_imagen"])
+    zip_path=base/"Pfleiderer_Imagenes_JPG.zip"
+    with zipfile.ZipFile(zip_path,"w",zipfile.ZIP_DEFLATED) as z:
+        for x in ok:
+            p=folder/x["archivo"]
+            if p.exists(): z.write(p,arcname=p.name)
+        z.write(manifest,arcname=manifest.name)
+        if fails:
+            err=base/"Pfleiderer_Incidencias.csv"
+            save_csv(err,fails,["orden","codigo","nombre","ficha","error"])
+            z.write(err,arcname=err.name)
+    print("\\nFinalizado:",len(ok),"correctas (incluye las ya existentes),",len(fails),"incidencias.")
+    print("ZIP creado:",zip_path)
+    input("\\nPulsa Enter para cerrar...")
+
+if __name__=="__main__":
+    main()
+'''.replace("__RECORDS__",payload)
+
+base=Path("/mnt/data")
+py=base/"Descargar_Pfleiderer_DESDE_FICHA.py"
+py.write_text(script,encoding="utf-8")
+py_compile.compile(str(py),doraise=True)
+bat=base/"Iniciar_Pfleiderer_DESDE_FICHA.bat"
+bat.write_text(r'''@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+where py >nul 2>nul
+if %errorlevel%==0 (
+  py -3 "Descargar_Pfleiderer_DESDE_FICHA.py"
+) else (
+  where python >nul 2>nul
+  if %errorlevel%==0 (
+    python "Descargar_Pfleiderer_DESDE_FICHA.py"
+  ) else (
+    echo No se encontro Python 3. Instala Python desde https://www.python.org/downloads/
+    pause
+  )
+)
+''',encoding="utf-8")
+readme=base/"LEEME_PFLEIDERER_DESDE_FICHA.txt"
+readme.write_text("""VERSIÓN ACTUALIZADA: OBTIENE LA IMAGEN DESDE LA FICHA
+
+La captura anterior mostró que unas rutas antiguas daban 404 y otras funcionaban.
+Esta versión usa la dirección exacta de cada ficha del Excel y toma la URL actual
+del elemento IMG cuyo texto ALT contiene el código del decorativo. Se comprobó en
+la ficha oficial F70002 que esta técnica devuelve una URL JPG pública con HTTP 200.
+
+Además, reanuda el proceso: conserva los archivos válidos que ya existan en la
+carpeta Pfleiderer_Imagenes, para no volver a descargar esos materiales.
+
+1. Descomprime este paquete en una carpeta nueva.
+2. Ejecuta Iniciar_Pfleiderer_DESDE_FICHA.bat.
+3. Necesitas Internet y Python 3.
+4. El ZIP de salida se llama Pfleiderer_Imagenes_JPG.zip.
+""",encoding="utf-8")
+package=base/"Herramienta_Pfleiderer_DESDE_FICHA.zip"
+with zipfile.ZipFile(package,"w",zipfile.ZIP_DEFLATED) as z:
+    for f in [py,bat,readme]:
+        z.write(f,arcname=f.name)
+print("Registros:",len(records)," | Sintaxis validada |",package)

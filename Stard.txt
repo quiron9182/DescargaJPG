@@ -1,0 +1,8 @@
+import openpyxl, os, re, json
+p="/mnt/data/Catalogo_Pfleiderer_412_Decorativos(1).xlsx"
+print(os.path.exists(p))
+if os.path.exists(p):
+    wb=openpyxl.load_workbook(p,data_only=False)
+    ws=wb["Decorativos"]
+    for r in range(2,8):
+        print(r, [ws.cell(r,c).value for c in range(1,5)], ws.cell(r,5).hyperlink.target if ws.cell(r,5).hyperlink else ws.cell(r,5).value)
